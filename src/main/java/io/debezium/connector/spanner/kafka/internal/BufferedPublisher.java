@@ -91,7 +91,10 @@ public class BufferedPublisher<V> {
         }
     }
 
-    private void publishBuffered() {
+    // Synchronized with the immediate publishing in buffer(): taking the buffered value and
+    // publishing it must be a single step, otherwise an urgent value buffered in between
+    // would be published first and the older buffered value would follow it.
+    private synchronized void publishBuffered() {
         TaskSyncContext context = taskSyncContextHolder.get();
         if (context == null || context.getRebalanceState() != RebalanceState.NEW_EPOCH_STARTED) {
             return;
