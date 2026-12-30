@@ -29,6 +29,9 @@ import io.debezium.connector.spanner.db.model.schema.SpannerSchema;
  */
 public class SchemaDao {
 
+    private static final String PG_SYSTEM_SCHEMAS = "('pg_catalog', 'information_schema', 'spanner_sys', 'spanner')";
+    private static final String GSQL_SYSTEM_SCHEMAS = "('INFORMATION_SCHEMA', 'SPANNER_SYS')";
+
     private final DatabaseClient databaseClient;
 
     public SchemaDao(DatabaseClient databaseClient) {
@@ -227,81 +230,113 @@ public class SchemaDao {
         return builder.build();
     }
 
+    private String qualifiedTableNameExpr(String alias) {
+        String prefix = alias.isEmpty() ? "" : alias + ".";
+        if (isPostgres()) {
+            return "CASE WHEN " + prefix + "table_schema = 'public' THEN " + prefix + "table_name " +
+                    "ELSE " + prefix + "table_schema || '.' || " + prefix + "table_name END";
+        }
+        return "IF(" + prefix + "table_schema = '', " + prefix + "table_name, " +
+                "CONCAT(" + prefix + "table_schema, '.', " + prefix + "table_name))";
+    }
+
     private ResultSet readColumnsInfo(ReadOnlyTransaction tx, Collection<String> tables) {
+        String qualifiedName = qualifiedTableNameExpr("c");
         Statement statement;
         if (isPostgres()) {
             statement = Statement.newBuilder("SELECT" +
-                    "  table_name," +
-                    "  column_name," +
-                    "  spanner_type," +
-                    "  ordinal_position," +
-                    "  CASE WHEN is_nullable = 'YES' THEN TRUE ELSE FALSE END AS is_nullable\n" +
+                    "  " + qualifiedName + " AS table_name," +
+                    "  c.column_name," +
+                    "  c.spanner_type," +
+                    "  c.ordinal_position," +
+                    "  CASE WHEN c.is_nullable = 'YES' THEN TRUE ELSE FALSE END AS is_nullable\n" +
                     "FROM" +
-                    "  information_schema.COLUMNS \n" +
+                    "  information_schema.columns c\n" +
+                    "INNER JOIN" +
+                    "  information_schema.tables t\n" +
+                    "ON" +
+                    "  t.table_catalog = c.table_catalog" +
+                    "  AND t.table_schema = c.table_schema" +
+                    "  AND t.table_name = c.table_name\n" +
                     "WHERE" +
-                    "  table_schema = 'public'" +
+                    "  t.table_type = 'BASE TABLE'" +
+                    "  AND LOWER(c.table_schema) NOT IN " + PG_SYSTEM_SCHEMAS +
                     (tables == null ? ""
-                            : " AND table_name = ANY(Array[" + tables.stream().map(s -> "'" + s + "'")
+                            : " AND (" + qualifiedName + ") = ANY(Array[" + tables.stream().map(s -> "'" + s + "'")
                                     .collect(Collectors.joining(",")) + "])"))
                     .build();
         }
         else {
-            statement = Statement.newBuilder("SELECT" +
-                    "  table_name," +
-                    "  column_name," +
-                    "  spanner_type," +
-                    "  ordinal_position," +
-                    "  IF(is_nullable = 'YES', true, false) AS is_nullable\n" +
+            Statement.Builder builder = Statement.newBuilder("SELECT" +
+                    "  " + qualifiedName + " AS table_name," +
+                    "  c.column_name," +
+                    "  c.spanner_type," +
+                    "  c.ordinal_position," +
+                    "  IF(c.is_nullable = 'YES', true, false) AS is_nullable\n" +
                     "FROM" +
-                    "  information_schema.COLUMNS \n" +
+                    "  information_schema.COLUMNS c\n" +
+                    "INNER JOIN" +
+                    "  information_schema.TABLES t\n" +
+                    "ON" +
+                    "  t.table_catalog = c.table_catalog" +
+                    "  AND t.table_schema = c.table_schema" +
+                    "  AND t.table_name = c.table_name\n" +
                     "WHERE" +
-                    "  table_catalog = ''" +
-                    "  AND table_schema = ''" +
-                    (tables == null ? "" : "  AND table_name in UNNEST(@tables)"))
-                    .bind("tables")
-                    .toStringArray(tables)
-                    .build();
+                    "  c.table_catalog = ''" +
+                    "  AND t.table_type = 'BASE TABLE'" +
+                    "  AND UPPER(c.table_schema) NOT IN " + GSQL_SYSTEM_SCHEMAS +
+                    (tables == null ? "" : "  AND (" + qualifiedName + ") IN UNNEST(@tables)"));
+            if (tables != null) {
+                builder.bind("tables").toStringArray(tables);
+            }
+            statement = builder.build();
         }
         return tx.executeQuery(statement);
     }
 
     private ResultSet readPrimaryColumns(ReadOnlyTransaction tx, Collection<String> tables) {
+        String qualifiedName = qualifiedTableNameExpr("");
         Statement statement;
         if (isPostgres()) {
             statement = Statement.newBuilder("SELECT" +
-                    "  table_name," +
+                    "  " + qualifiedName + " AS table_name," +
                     "  column_name\n" +
                     "FROM" +
                     "  information_schema.index_columns \n" +
                     "WHERE" +
-                    "   index_name = 'PRIMARY_KEY'" +
+                    "  index_name = 'PRIMARY_KEY'" +
+                    "  AND LOWER(table_schema) NOT IN " + PG_SYSTEM_SCHEMAS +
                     (tables == null ? ""
-                            : "  AND table_name = ANY(Array[" + tables.stream().map(s -> "'" + s + "'")
+                            : " AND (" + qualifiedName + ") = ANY(Array[" + tables.stream().map(s -> "'" + s + "'")
                                     .collect(Collectors.joining(",")) + "])"))
                     .build();
         }
         else {
-            statement = Statement.newBuilder("SELECT" +
-                    "  table_name," +
+            Statement.Builder builder = Statement.newBuilder("SELECT" +
+                    "  " + qualifiedName + " AS table_name," +
                     "  column_name\n" +
                     "FROM" +
                     "  information_schema.index_columns \n" +
                     "WHERE" +
-                    "   index_name = 'PRIMARY_KEY'" +
-                    (tables == null ? "" : "  AND table_name in UNNEST(@tables)"))
-                    .bind("tables")
-                    .toStringArray(tables)
-                    .build();
+                    "  table_catalog = ''" +
+                    "  AND index_name = 'PRIMARY_KEY'" +
+                    "  AND UPPER(table_schema) NOT IN " + GSQL_SYSTEM_SCHEMAS +
+                    (tables == null ? "" : "  AND (" + qualifiedName + ") IN UNNEST(@tables)"));
+            if (tables != null) {
+                builder.bind("tables").toStringArray(tables);
+            }
+            statement = builder.build();
         }
         return tx.executeQuery(statement);
     }
 
     private ResultSet readChangeStreamInfo(ReadOnlyTransaction tx, String streamName) {
+        String qualifiedCstName = qualifiedTableNameExpr("cst");
         Statement statement;
         if (isPostgres()) {
             statement = Statement.newBuilder("select" +
                     "  CASE WHEN cs.all = 'YES' then true else false end AS all," +
-                    "  cst.table_name," +
+                    "  " + qualifiedCstName + " AS table_name," +
                     "  CASE WHEN cst.all_columns = 'YES' then true else false end AS all_columns," +
                     "  csc.column_name\n" +
                     "from" +
@@ -314,6 +349,7 @@ public class SchemaDao {
                     "  information_schema.change_stream_columns csc\n" +
                     "on" +
                     "  csc.change_stream_name = cs.change_stream_name\n" +
+                    "  and csc.table_schema = cst.table_schema\n" +
                     "  and csc.table_name = cst.table_name\n" +
                     "where cs.change_stream_name = $1")
                     .bind("p1")
@@ -323,7 +359,7 @@ public class SchemaDao {
         else {
             statement = Statement.newBuilder("select" +
                     "  cs.all," +
-                    "  cst.table_name," +
+                    "  " + qualifiedCstName + " AS table_name," +
                     "  cst.all_columns," +
                     "  csc.column_name\n" +
                     "from" +
@@ -336,6 +372,7 @@ public class SchemaDao {
                     "  information_schema.change_stream_columns csc\n" +
                     "on" +
                     "  csc.change_stream_name = cs.change_stream_name\n" +
+                    "  and csc.table_schema = cst.table_schema\n" +
                     "  and csc.table_name = cst.table_name\n" +
                     "where cs.change_stream_name = @streamName")
                     .bind("streamName")
