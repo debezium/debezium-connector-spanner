@@ -5,9 +5,12 @@
  */
 package io.debezium.connector.spanner.db.metadata;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.atLeast;
@@ -31,7 +34,10 @@ import com.google.cloud.spanner.ReadOnlyTransaction;
 import com.google.cloud.spanner.SpannerException;
 
 import io.debezium.connector.spanner.db.dao.SchemaDao;
+import io.debezium.connector.spanner.db.model.schema.ChangeStreamSchema;
 import io.debezium.connector.spanner.db.model.schema.Column;
+import io.debezium.connector.spanner.db.model.schema.SpannerSchema;
+import io.debezium.connector.spanner.db.model.schema.TableSchema;
 
 class SchemaRegistryTest {
 
@@ -153,5 +159,167 @@ class SchemaRegistryTest {
         schemaRegistry.updateSchemaFromStaleTimestamp(tableId, timestamp, rowType);
         assertEquals(1, schemaRegistry.getAllTables().size());
         assertEquals("Name", schemaRegistry.getAllTables().iterator().next().getTableName());
+    }
+
+    @Test
+    void testCheckSchemaRefreshesInsteadOfThrowingNpeForUncachedNamedSchemaTable() {
+        TableId namedTableId = TableId.getTableId("billing.orders");
+        Column idCol = Column.create("id", "INT64", true, 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+
+        SpannerSchema.SpannerSchemaBuilder initialBuilder = SpannerSchema.builder();
+        initialBuilder.addPrimaryColumn("orders", "id");
+        initialBuilder.addColumn("orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+        SpannerSchema initialSchema = initialBuilder.build();
+
+        SpannerSchema.SpannerSchemaBuilder updatedBuilder = SpannerSchema.builder();
+        updatedBuilder.addPrimaryColumn("orders", "id");
+        updatedBuilder.addColumn("orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+        updatedBuilder.addPrimaryColumn("billing.orders", "id");
+        updatedBuilder.addColumn("billing.orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+        SpannerSchema updatedSchema = updatedBuilder.build();
+
+        ChangeStreamSchema allStream = ChangeStreamSchema.builder()
+                .name("all_stream")
+                .allTables(true)
+                .build();
+
+        SchemaDao schemaDao = mock(SchemaDao.class);
+        when(schemaDao.getStream(any(), eq("all_stream"))).thenReturn(allStream);
+        when(schemaDao.getSchema(any())).thenReturn(initialSchema, updatedSchema);
+
+        Runnable resetTrigger = mock(Runnable.class);
+        SchemaRegistry registry = new SchemaRegistry("all_stream", schemaDao, resetTrigger);
+        registry.init("task-0");
+
+        assertDoesNotThrow(() -> registry.checkSchema(namedTableId, Timestamp.ofTimeMicroseconds(100L), List.of(idCol)));
+        verify(resetTrigger).run();
+        assertThat(registry.getWatchedTable(namedTableId).getName()).isEqualTo("billing.orders");
+    }
+
+    @Test
+    void testCheckSchemaRefreshesWhenTableMissingFromSelectiveChangeStream() {
+        TableId namedTableId = TableId.getTableId("billing.orders");
+        Column idCol = Column.create("id", "INT64", true, 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+
+        SpannerSchema.SpannerSchemaBuilder schemaBuilder = SpannerSchema.builder();
+        schemaBuilder.addPrimaryColumn("orders", "id");
+        schemaBuilder.addColumn("orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+        schemaBuilder.addPrimaryColumn("billing.orders", "id");
+        schemaBuilder.addColumn("billing.orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+        SpannerSchema spannerSchema = schemaBuilder.build();
+
+        ChangeStreamSchema initialStream = ChangeStreamSchema.builder()
+                .name("selective_stream")
+                .allTables(false)
+                .table("orders", true)
+                .build();
+
+        ChangeStreamSchema updatedStream = ChangeStreamSchema.builder()
+                .name("selective_stream")
+                .allTables(false)
+                .table("orders", true)
+                .table("billing.orders", true)
+                .build();
+
+        SchemaDao schemaDao = mock(SchemaDao.class);
+        when(schemaDao.getStream(any(), eq("selective_stream"))).thenReturn(initialStream, updatedStream);
+        when(schemaDao.getSchema(any(), any())).thenReturn(spannerSchema);
+
+        Runnable resetTrigger = mock(Runnable.class);
+        SchemaRegistry registry = new SchemaRegistry("selective_stream", schemaDao, resetTrigger);
+        registry.init("task-0");
+
+        assertDoesNotThrow(() -> registry.checkSchema(namedTableId, Timestamp.ofTimeMicroseconds(100L), List.of(idCol)));
+        verify(resetTrigger).run();
+        assertThat(registry.getWatchedTable(namedTableId).getName()).isEqualTo("billing.orders");
+    }
+
+    @Test
+    void testGetWatchedTableCoexistsDefaultAndNamedSchemaTables() {
+        SpannerSchema.SpannerSchemaBuilder schemaBuilder = SpannerSchema.builder();
+        schemaBuilder.addPrimaryColumn("orders", "id");
+        schemaBuilder.addColumn("orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+        schemaBuilder.addColumn("orders", "status", "STRING(64)", 2L, true, Dialect.GOOGLE_STANDARD_SQL);
+        schemaBuilder.addPrimaryColumn("billing.orders", "id");
+        schemaBuilder.addColumn("billing.orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+        schemaBuilder.addColumn("billing.orders", "amount", "INT64", 2L, true, Dialect.GOOGLE_STANDARD_SQL);
+        SpannerSchema spannerSchema = schemaBuilder.build();
+
+        ChangeStreamSchema selectiveStream = ChangeStreamSchema.builder()
+                .name("selective_stream")
+                .allTables(false)
+                .table("orders", false)
+                .column("orders", "status")
+                .table("billing.orders", false)
+                .column("billing.orders", "amount")
+                .build();
+
+        SchemaDao schemaDao = mock(SchemaDao.class);
+        when(schemaDao.getStream(any(), eq("selective_stream"))).thenReturn(selectiveStream);
+        when(schemaDao.getSchema(any(), any())).thenReturn(spannerSchema);
+
+        SchemaRegistry registry = new SchemaRegistry("selective_stream", schemaDao, mock(Runnable.class));
+        registry.init("task-0");
+
+        TableSchema defaultOrders = registry.getWatchedTable(TableId.getTableId("orders"));
+        assertThat(defaultOrders.getName()).isEqualTo("orders");
+        assertThat(defaultOrders.getColumn("id")).isNotNull();
+        assertThat(defaultOrders.getColumn("status")).isNotNull();
+        assertThat(defaultOrders.getColumn("amount")).isNull();
+
+        TableSchema billingOrders = registry.getWatchedTable(TableId.getTableId("billing.orders"));
+        assertThat(billingOrders.getName()).isEqualTo("billing.orders");
+        assertThat(billingOrders.getColumn("id")).isNotNull();
+        assertThat(billingOrders.getColumn("amount")).isNotNull();
+        assertThat(billingOrders.getColumn("status")).isNull();
+    }
+
+    @Test
+    void testGetWatchedTableThrowsWhenTableNotFoundInRegistry() {
+        SpannerSchema.SpannerSchemaBuilder schemaBuilder = SpannerSchema.builder();
+        schemaBuilder.addPrimaryColumn("orders", "id");
+        schemaBuilder.addColumn("orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+
+        ChangeStreamSchema allStream = ChangeStreamSchema.builder()
+                .name("all_stream")
+                .allTables(true)
+                .build();
+
+        SchemaDao schemaDao = mock(SchemaDao.class);
+        when(schemaDao.getStream(any(), eq("all_stream"))).thenReturn(allStream);
+        when(schemaDao.getSchema(any())).thenReturn(schemaBuilder.build());
+
+        SchemaRegistry registry = new SchemaRegistry("all_stream", schemaDao, mock(Runnable.class));
+        registry.init("task-0");
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> registry.getWatchedTable(TableId.getTableId("billing.orders")));
+        assertThat(ex.getMessage()).contains("Table not found in schema registry: billing.orders");
+    }
+
+    @Test
+    void testGetWatchedTableThrowsWhenTableNotWatchedByChangeStream() {
+        SpannerSchema.SpannerSchemaBuilder schemaBuilder = SpannerSchema.builder();
+        schemaBuilder.addPrimaryColumn("orders", "id");
+        schemaBuilder.addColumn("orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+        schemaBuilder.addPrimaryColumn("billing.orders", "id");
+        schemaBuilder.addColumn("billing.orders", "id", "INT64", 1L, false, Dialect.GOOGLE_STANDARD_SQL);
+
+        ChangeStreamSchema selectiveStream = ChangeStreamSchema.builder()
+                .name("selective_stream")
+                .allTables(false)
+                .table("orders", true)
+                .build();
+
+        SchemaDao schemaDao = mock(SchemaDao.class);
+        when(schemaDao.getStream(any(), eq("selective_stream"))).thenReturn(selectiveStream);
+        when(schemaDao.getSchema(any(), any())).thenReturn(schemaBuilder.build());
+
+        SchemaRegistry registry = new SchemaRegistry("selective_stream", schemaDao, mock(Runnable.class));
+        registry.init("task-0");
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> registry.getWatchedTable(TableId.getTableId("billing.orders")));
+        assertThat(ex.getMessage()).contains("Table not watched by change stream 'selective_stream': billing.orders");
     }
 }

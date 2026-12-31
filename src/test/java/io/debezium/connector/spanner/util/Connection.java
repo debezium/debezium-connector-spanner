@@ -142,6 +142,36 @@ public class Connection {
         future.get();
     }
 
+    public void createSchema(String schemaName) throws ExecutionException, InterruptedException {
+        this.updateDDL(List.of("create schema " + schemaName));
+    }
+
+    public boolean dropSchema(String schemaName) throws InterruptedException {
+        try {
+            this.updateDDL(List.of("drop schema " + schemaName));
+        }
+        catch (ExecutionException ex) {
+            LOG.warn("Can`t drop schema", ex);
+            return false;
+        }
+        return true;
+    }
+
+    public void createView(String viewName, String selectSql) throws ExecutionException, InterruptedException {
+        this.updateDDL(List.of("create view " + viewName + " sql security invoker as " + selectSql));
+    }
+
+    public boolean dropView(String viewName) throws InterruptedException {
+        try {
+            this.updateDDL(List.of("drop view " + viewName));
+        }
+        catch (ExecutionException ex) {
+            LOG.warn("Can`t drop view", ex);
+            return false;
+        }
+        return true;
+    }
+
     public void createTable(String tableDefinition) throws ExecutionException, InterruptedException {
         this.updateDDL(List.of("create table " + tableDefinition));
     }
@@ -497,7 +527,7 @@ public class Connection {
         if (isPostgres()) {
             statement = Statement.newBuilder("select * from information_schema.change_streams " +
                     "where change_stream_name = $1")
-                    .bind("p1").to(changeStreamName).build();
+                    .bind("p1").to(changeStreamName.toLowerCase(Locale.ROOT)).build();
         }
         else {
             statement = Statement.newBuilder("select * from information_schema.change_streams " +
@@ -510,20 +540,36 @@ public class Connection {
     }
 
     public boolean isTableExist(String tableName) {
+        String schemaName;
+        String bareTableName;
+        int dotIndex = tableName.indexOf('.');
+        if (dotIndex >= 0) {
+            schemaName = tableName.substring(0, dotIndex);
+            bareTableName = tableName.substring(dotIndex + 1);
+        }
+        else {
+            schemaName = isPostgres() ? "public" : "";
+            bareTableName = tableName;
+        }
+
         Statement statement;
         if (isPostgres()) {
             statement = Statement
                     .newBuilder(
-                            "select * from information_schema.tables where table_schema = '' and table_catalog = '' " +
-                                    "and table_name = $1")
-                    .bind("p1").to(tableName).build();
+                            "select * from information_schema.tables where table_schema = $1 " +
+                                    "and table_name = $2")
+                    .bind("p1").to(schemaName.toLowerCase(Locale.ROOT))
+                    .bind("p2").to(bareTableName.toLowerCase(Locale.ROOT))
+                    .build();
         }
         else {
             statement = Statement
                     .newBuilder(
-                            "select * from information_schema.tables where table_schema = '' and table_catalog = '' " +
+                            "select * from information_schema.tables where table_catalog = '' and table_schema = @tableSchema " +
                                     "and table_name = @tableName")
-                    .bind("tableName").to(tableName).build();
+                    .bind("tableSchema").to(schemaName)
+                    .bind("tableName").to(bareTableName)
+                    .build();
         }
         try (ResultSet resultSet = this.executeSelect(statement)) {
             return resultSet.next();

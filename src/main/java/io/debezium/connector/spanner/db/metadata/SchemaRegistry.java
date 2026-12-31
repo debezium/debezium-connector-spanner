@@ -65,8 +65,14 @@ public class SchemaRegistry {
             throw new IllegalStateException(DATABASE_SCHEMA_NOT_CACHED);
         }
         TableSchema table = spannerSchema.getTable(tableId);
+        if (table == null) {
+            throw new IllegalStateException("Table not found in schema registry: " + tableId.getTableName());
+        }
 
-        ChangeStreamSchema.Table streamTable = changeStream.getTable(table.getName());
+        ChangeStreamSchema.Table streamTable = changeStream == null ? null : changeStream.getTable(table.getName());
+        if (streamTable == null) {
+            throw new IllegalStateException("Table not watched by change stream '" + streamName + "': " + table.getName());
+        }
 
         List<Column> columns = table.columns().stream()
                 .filter(column -> column.isPrimaryKey() || streamTable.hasColumn(column.getName()))
@@ -90,13 +96,17 @@ public class SchemaRegistry {
             throw new IllegalStateException(DATABASE_SCHEMA_NOT_CACHED);
         }
         TableSchema schemaTable = this.spannerSchema.getTable(tableId);
-        TableSchema watchedTable = this.getWatchedTable(tableId);
-
         if (schemaTable == null) {
             LOGGER.warn("Table not found in registry : {}", tableId.getTableName());
             return false;
         }
 
+        if (this.changeStream == null || this.changeStream.getTable(schemaTable.getName()) == null) {
+            LOGGER.warn("Table not found in change stream '{}' : {}", streamName, tableId.getTableName());
+            return false;
+        }
+
+        TableSchema watchedTable = this.getWatchedTable(tableId);
         return SchemaValidator.validate(schemaTable, watchedTable, rowType);
     }
 
